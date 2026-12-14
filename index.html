@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RRT* 路徑規劃 RRT* Path Planning</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,"Noto Sans TC",sans-serif;background:#101408;color:#edf3e2}
+header{padding:20px 16px 8px;max-width:1100px;margin:auto}h1{margin:0;font-size:clamp(22px,5vw,36px)}
+.sub{color:#b3c29a;margin:6px 0}.wrap{max-width:1100px;margin:auto;padding:12px 16px 24px;display:grid;gap:14px}
+@media(min-width:860px){.wrap{grid-template-columns:320px 1fr}}
+.card{background:#1b2410;border:1px solid #3a4d22;border-radius:16px;padding:16px}
+canvas{width:100%;height:auto;background:#141c0b;border-radius:12px;display:block}
+label{display:block;font-size:14px;margin:12px 0 4px;color:#d6e2c0}input[type=range]{width:100%;accent-color:#a3e635}
+.val{color:#bef264;font-weight:700}.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+button{background:#65a30d;color:#fff;border:0;border-radius:10px;padding:10px 14px;font-size:15px;cursor:pointer}
+button.alt{background:#3f4a2a}button:active{transform:scale(.98)}
+.stats{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px}
+.stat{background:#101408;border-radius:10px;padding:10px}.stat b{display:block;font-size:18px;color:#bef264}
+.stat span{font-size:12px;color:#a3b489}footer{max-width:1100px;margin:auto;padding:0 16px 28px;color:#8fa076;font-size:13px;line-height:1.6}
+.note{font-size:13px;color:#bfcda6;line-height:1.6}
+</style></head><body>
+<header><h1>🌲 RRT* 路徑規劃 RRT* Path Planning</h1>
+<p class="sub">在障礙環境中隨機生長樹、近鄰重接線（rewiring）逼近最佳路徑，並與 PRM 比較收斂。</p></header>
+<main class="wrap">
+<section class="card"><h2>規劃參數</h2>
+<label>步長 η <span class="val" id="vEta"></span></label><input id="eta" type="range" min="3" max="12" step="0.5" value="7">
+<label>目標偏置 <span class="val" id="vBias"></span></label><input id="bias" type="range" min="0" max="0.3" step="0.01" value="0.08">
+<label>重接線半徑係數 γ <span class="val" id="vGamma"></span></label><input id="gamma" type="range" min="10" max="90" step="1" value="45">
+<label>隨機種子 <span class="val" id="vSeed"></span></label><input id="seed" type="range" min="1" max="99" step="1" value="7">
+<div class="row"><button id="run">▶ 生長 300 節點</button><button id="run2" class="alt">生長 1500</button>
+<button id="prm" class="alt">跑 PRM 比較</button><button id="reset" class="alt">重置</button></div>
+<div class="stats">
+<div class="stat"><b id="sN">1</b><span>RRT* 節點數</span></div>
+<div class="stat"><b id="sCost">—</b><span>RRT* 最佳路徑成本</span></div>
+<div class="stat"><b id="sRew">0</b><span>重接線次數</span></div>
+<div class="stat"><b id="sPrm">—</b><span>PRM 路徑成本</span></div>
+<div class="stat"><b id="sStraight">127.3</b><span>直線距離（下界）</span></div>
+<div class="stat"><b id="sRatio">—</b><span>成本 / 直線距離</span></div></div>
+<p class="note">教學模型（示意）：100×100 平面、圓形與矩形障礙（範例場景）。
+RRT* 近鄰半徑 r = min(η·2, γ·√(ln n / n))，新節點在半徑內選最低成本父節點，
+再嘗試把鄰居改接至新節點並傳播成本下降至子樹。PRM 均勻取樣後以 k 近鄰連邊、Dijkstra 求路徑。</p>
+</section>
+<section class="card"><h2>搜尋樹與路徑</h2><canvas id="cv" width="720" height="720"></canvas>
+<p class="note">綠：起點；黃：終點；亮綠粗線：目前最佳路徑；淡線：搜尋樹。
+節點越多，路徑成本應單調不增、逐漸逼近最佳——這正是 RRT* 的漸進最佳性。</p></section>
+</main>
+<footer>免責聲明：本網站為非營利教育用途之教學模型與示意模擬，場景為範例資料，
+不構成任何機器人導航、自動駕駛或安全相關決策之建議。實際系統須經專業驗證。</footer>
+<script>
+"use strict";
+var START={x:6,y:6},GOAL={x:94,y:94};
+var CIRCLES=[{x:30,y:38,r:11},{x:58,y:24,r:9},{x:70,y:62,r:12},{x:38,y:74,r:9},{x:84,y:34,r:7}];
+var RECTS=[{x:44,y:44,w:16,h:7},{x:14,y:56,w:7,h:18},{x:60,y:82,w:18,h:6}];
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;var t=Math.imul(a^a>>>15,1|a);
+  t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+function dist(a,b){return Math.hypot(a.x-b.x,a.y-b.y);}
+function steer(from,to,eta){var d=dist(from,to);if(d<=eta)return{x:to.x,y:to.y};
+  return{x:from.x+(to.x-from.x)/d*eta,y:from.y+(to.y-from.y)/d*eta};}
+function pointInObs(p){var i;
+  for(i=0;i<CIRCLES.length;i++){var c=CIRCLES[i];if(Math.hypot(p.x-c.x,p.y-c.y)<c.r+0.6)return true;}
+  for(i=0;i<RECTS.length;i++){var r=RECTS[i];
+    if(p.x>r.x-0.6&&p.x<r.x+r.w+0.6&&p.y>r.y-0.6&&p.y<r.y+r.h+0.6)return true;}
+  return false;}
+function segCircle(a,b,c){var dx=b.x-a.x,dy=b.y-a.y,L2=dx*dx+dy*dy||1e-9;
+  var t=Math.max(0,Math.min(1,((c.x-a.x)*dx+(c.y-a.y)*dy)/L2));
+  return Math.hypot(a.x+t*dx-c.x,a.y+t*dy-c.y)<c.r+0.6;}
+function segRect(a,b,r){ // Liang-Barsky clip against inflated rect
+  var xmin=r.x-0.6,xmax=r.x+r.w+0.6,ymin=r.y-0.6,ymax=r.y+r.h+0.6;
+  var dx=b.x-a.x,dy=b.y-a.y,t0=0,t1=1;
+  var p=[-dx,dx,-dy,dy],q=[a.x-xmin,xmax-a.x,a.y-ymin,ymax-a.y];
+  for(var i=0;i<4;i++){if(Math.abs(p[i])<1e-12){if(q[i]<0)return false;}
+    else{var t=q[i]/p[i];if(p[i]<0){if(t>t1)return false;if(t>t0)t0=t;}
+      else{if(t<t0)return false;if(t<t1)t1=t;}}}
+  return t0<=t1;}
+function collisionFree(a,b){var i;
+  for(i=0;i<CIRCLES.length;i++)if(segCircle(a,b,CIRCLES[i]))return false;
+  for(i=0;i<RECTS.length;i++)if(segRect(a,b,RECTS[i]))return false;
+  return true;}
+function createPlanner(opts){
+  opts=opts||{};var eta=opts.eta||7,bias=(opts.bias==null?0.08:opts.bias),gamma=opts.gamma||45;
+  var rng=mulberry32(opts.seed||7);
+  var nodes=[{x:START.x,y:START.y,parent:-1,cost:0,children:[]}];
+  var rewires=0,bestGoal=-1,bestCost=Infinity,history=[];
+  function radius(){var n=nodes.length;return Math.min(eta*2.2,gamma*Math.sqrt(Math.log(n+1)/(n+1))+2);}
+  function propagate(idx){var stack=nodes[idx].children.slice();
+    while(stack.length){var ci=stack.pop(),ch=nodes[ci];
+      ch.cost=nodes[ch.parent].cost+dist(nodes[ch.parent],ch);
+      for(var i=0;i<ch.children.length;i++)stack.push(ch.children[i]);}}
+  function iterate(count){
+    for(var it=0;it<count;it++){
+      var sample=rng()<bias?{x:GOAL.x,y:GOAL.y}:{x:rng()*100,y:rng()*100};
+      var near=0,nd=Infinity;
+      for(var i=0;i<nodes.length;i++){var d=dist(nodes[i],sample);if(d<nd){nd=d;near=i;}}
+      var np=steer(nodes[near],sample,eta);
+      if(pointInObs(np)||!collisionFree(nodes[near],np))continue;
+      var r=radius(),nbrs=[];
+      for(i=0;i<nodes.length;i++)if(dist(nodes[i],np)<=r)nbrs.push(i);
+      var parent=near,best=nodes[near].cost+dist(nodes[near],np);
+      nbrs.forEach(function(i){if(collisionFree(nodes[i],np)){
+        var c=nodes[i].cost+dist(nodes[i],np);if(c<best){best=c;parent=i;}}});
+      var idx=nodes.length;
+      nodes.push({x:np.x,y:np.y,parent:parent,cost:best,children:[]});
+      nodes[parent].children.push(idx);
+      nbrs.forEach(function(i){if(i===parent)return;
+        var c=best+dist(np,nodes[i]);
+        if(c<nodes[i].cost-1e-9&&collisionFree(np,nodes[i])){
+          var old=nodes[i].parent;
+          nodes[old].children=nodes[old].children.filter(function(x){return x!==i;});
+          nodes[i].parent=idx;nodes[i].cost=c;nodes[idx].children.push(i);
+          rewires++;propagate(i);}});
+      if(dist(np,GOAL)<=eta&&collisionFree(np,GOAL)){
+        var gc=best+dist(np,GOAL);
+        if(gc<bestCost){bestCost=gc;bestGoal=idx;}}
+      // goal cost may improve via rewired ancestors
+      if(bestGoal>=0){var gc2=nodes[bestGoal].cost+dist(nodes[bestGoal],GOAL);
+        if(gc2<bestCost)bestCost=gc2;}
+    }
+    history.push({n:nodes.length,cost:bestCost});
+    return {n:nodes.length,cost:bestCost,rewires:rewires};
+  }
+  function bestPath(){if(bestGoal<0)return null;var path=[{x:GOAL.x,y:GOAL.y}],i=bestGoal;
+    while(i>=0){path.push({x:nodes[i].x,y:nodes[i].y});i=nodes[i].parent;}
+    return path.reverse();}
+  return {iterate:iterate,bestPath:bestPath,
+    get nodes(){return nodes;},get rewires(){return rewires;},
+    get bestCost(){return bestCost;},get history(){return history;},radius:radius};
+}
+function runPRM(seed,count,k){
+  count=count||500;k=k||10;var rng=mulberry32(seed||7);
+  var pts=[{x:START.x,y:START.y},{x:GOAL.x,y:GOAL.y}];
+  while(pts.length<count+2){var p={x:rng()*100,y:rng()*100};if(!pointInObs(p))pts.push(p);}
+  var adj=pts.map(function(){return[];});
+  pts.forEach(function(p,i){var ds=pts.map(function(q,j){return{j:j,d:dist(p,q)};})
+    .filter(function(o){return o.j!==i;}).sort(function(a,b){return a.d-b.d;}).slice(0,k);
+    ds.forEach(function(o){if(collisionFree(p,pts[o.j])){
+      adj[i].push({to:o.j,w:o.d});adj[o.j].push({to:i,w:o.d});}});});
+  var D=new Array(pts.length).fill(Infinity),prev=new Array(pts.length).fill(-1),done=new Array(pts.length).fill(false);
+  D[0]=0;
+  for(var it=0;it<pts.length;it++){var u=-1,bd=Infinity;
+    for(var i=0;i<pts.length;i++)if(!done[i]&&D[i]<bd){bd=D[i];u=i;}
+    if(u<0)break;done[u]=true;if(u===1)break;
+    adj[u].forEach(function(e){if(D[u]+e.w<D[e.to]){D[e.to]=D[u]+e.w;prev[e.to]=u;}});}
+  if(!isFinite(D[1]))return{cost:Infinity,path:null,n:pts.length};
+  var path=[],cur=1;while(cur>=0){path.push(pts[cur]);cur=prev[cur];}
+  return{cost:D[1],path:path.reverse(),n:pts.length};
+}
+var planner=null,prmResult=null;
+function $(id){return document.getElementById(id);}
+function readOpts(){return{eta:+$("eta").value,bias:+$("bias").value,gamma:+$("gamma").value,seed:+$("seed").value};}
+function labels(){var o=readOpts();$("vEta").textContent=o.eta;$("vBias").textContent=o.bias.toFixed(2);
+  $("vGamma").textContent=o.gamma;$("vSeed").textContent=o.seed;}
+function newPlanner(){planner=createPlanner(readOpts());prmResult=null;refresh();}
+function draw(){var cv=$("cv");if(!cv||!cv.getContext)return;var c=cv.getContext("2d");if(!c)return;
+  var W=cv.width,S=W/100;c.clearRect(0,0,W,cv.height);
+  function X(x){return x*S;}function Y(y){return cv.height-y*S;}
+  c.fillStyle="#57534e";CIRCLES.forEach(function(o){c.beginPath();c.arc(X(o.x),Y(o.y),o.r*S,0,7);c.fill();});
+  RECTS.forEach(function(r){c.fillRect(X(r.x),Y(r.y+r.h),r.w*S,r.h*S);});
+  if(planner){c.strokeStyle="rgba(163,230,53,.28)";c.beginPath();
+    planner.nodes.forEach(function(n){if(n.parent>=0){var p=planner.nodes[n.parent];
+      c.moveTo(X(p.x),Y(p.y));c.lineTo(X(n.x),Y(n.y));}});c.stroke();
+    var path=planner.bestPath();
+    if(path){c.strokeStyle="#bef264";c.lineWidth=4;c.beginPath();
+      path.forEach(function(p,i){i?c.lineTo(X(p.x),Y(p.y)):c.moveTo(X(p.x),Y(p.y));});c.stroke();c.lineWidth=1;}}
+  if(prmResult&&prmResult.path){c.strokeStyle="#f472b6";c.lineWidth=3;c.setLineDash([7,5]);c.beginPath();
+    prmResult.path.forEach(function(p,i){i?c.lineTo(X(p.x),Y(p.y)):c.moveTo(X(p.x),Y(p.y));});c.stroke();
+    c.setLineDash([]);c.lineWidth=1;}
+  c.fillStyle="#22c55e";c.beginPath();c.arc(X(START.x),Y(START.y),8,0,7);c.fill();
+  c.fillStyle="#facc15";c.beginPath();c.arc(X(GOAL.x),Y(GOAL.y),8,0,7);c.fill();
+  c.fillStyle="#edf3e2";c.font="14px sans-serif";c.fillText("起點",X(START.x)+10,Y(START.y));
+  c.fillText("終點",X(GOAL.x)-34,Y(GOAL.y)-10);}
+function refresh(){labels();if(!planner)return;
+  $("sN").textContent=planner.nodes.length;
+  $("sCost").textContent=isFinite(planner.bestCost)?planner.bestCost.toFixed(1):"未找到";
+  $("sRew").textContent=planner.rewires;
+  $("sPrm").textContent=prmResult?(isFinite(prmResult.cost)?prmResult.cost.toFixed(1):"未找到"):"—";
+  $("sRatio").textContent=isFinite(planner.bestCost)?(planner.bestCost/dist(START,GOAL)).toFixed(3):"—";
+  draw();}
+["eta","bias","gamma","seed"].forEach(function(id){$(id).addEventListener("input",newPlanner);});
+$("run").addEventListener("click",function(){planner.iterate(300);refresh();});
+$("run2").addEventListener("click",function(){planner.iterate(1500);refresh();});
+$("prm").addEventListener("click",function(){prmResult=runPRM(readOpts().seed,500,10);refresh();});
+$("reset").addEventListener("click",newPlanner);
+window.__app={createPlanner:createPlanner,runPRM:runPRM,collisionFree:collisionFree,steer:steer,
+  pointInObs:pointInObs,dist:dist,mulberry32:mulberry32,START:START,GOAL:GOAL,
+  getPlanner:function(){return planner;}};
+newPlanner();planner.iterate(600);refresh();
+</script></body></html>
